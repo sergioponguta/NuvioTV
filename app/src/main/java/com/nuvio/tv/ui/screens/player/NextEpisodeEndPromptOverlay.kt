@@ -44,6 +44,7 @@ fun NextEpisodeEndPromptOverlay(
     nextEpisode: NextEpisodeInfo,
     onContinue: () -> Unit,
     onReturnToDetails: () -> Unit,
+    sourceName: String? = null,
     modifier: Modifier = Modifier
 ) {
     val continueFocusRequester = remember { FocusRequester() }
@@ -103,6 +104,14 @@ fun NextEpisodeEndPromptOverlay(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
+            if (!sourceName.isNullOrBlank()) {
+                Text(
+                    text = stringResource(R.string.next_episode_same_source, sourceName),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White.copy(alpha = 0.62f),
+                    textAlign = TextAlign.Center
+                )
+            }
 
             Spacer(modifier = Modifier.height(14.dp))
 

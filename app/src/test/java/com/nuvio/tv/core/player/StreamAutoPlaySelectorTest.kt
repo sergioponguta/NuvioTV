@@ -525,20 +525,120 @@ class StreamAutoPlaySelectorTest {
         assertEquals(listOf(regular, cachedDebrid), ordered)
     }
 
+    @Test
+    fun `same source pick only considers the current addon`() {
+        val otherAddonMatch = stream(
+            addonName = "OtherAddon",
+            url = "https://example.com/other.m3u8",
+            filename = "Show.S01E04.mkv"
+        )
+        val mine = stream(
+            addonName = "Mine",
+            url = "https://example.com/mine.m3u8",
+            filename = "Show.S01E04.LATINO.mkv"
+        )
+
+        val selected = StreamAutoPlaySelector.selectSameSourceStream(
+            streams = listOf(otherAddonMatch, mine),
+            addonName = "Mine",
+            nextFilename = "Show.S01E04.mkv"
+        )
+
+        assertEquals(mine, selected)
+    }
+
+    @Test
+    fun `same source pick prefers filename language quality and size match`() {
+        val wrongLanguage = stream(
+            addonName = "Mine",
+            url = "https://example.com/wrong.m3u8",
+            name = "English 720p",
+            filename = "Show.S01E04.ENG.720p.mkv",
+            videoSize = 400_000_000L,
+            qualityValue = 2
+        )
+        val rightOne = stream(
+            addonName = "Mine",
+            url = "https://example.com/right.m3u8",
+            name = "Latino 1080p",
+            filename = "Show.S01E04.LATINO.1080p.mkv",
+            videoSize = 1_100_000_000L,
+            qualityValue = 3
+        )
+
+        val selected = StreamAutoPlaySelector.selectSameSourceStream(
+            streams = listOf(wrongLanguage, rightOne),
+            addonName = "Mine",
+            nextFilename = "Show.S01E04.LATINO.1080p.mkv",
+            currentText = "Latino 1080p Show.S01E03.LATINO.1080p.mkv",
+            currentSizeBytes = 1_000_000_000L,
+            currentQualityValue = 3
+        )
+
+        assertEquals(rightOne, selected)
+    }
+
+    @Test
+    fun `same source pick prefers binge group over first playable`() {
+        val first = stream(
+            addonName = "Mine",
+            url = "https://example.com/first.m3u8",
+            name = "First"
+        )
+        val binge = stream(
+            addonName = "Mine",
+            url = "https://example.com/binge.m3u8",
+            name = "Binge",
+            bingeGroup = "same-group"
+        )
+
+        val selected = StreamAutoPlaySelector.selectSameSourceStream(
+            streams = listOf(first, binge),
+            addonName = "Mine",
+            bingeGroup = "same-group"
+        )
+
+        assertEquals(binge, selected)
+    }
+
+    @Test
+    fun `same source pick returns null when the source has no playable stream`() {
+        val uncached = stream(
+            addonName = "Mine",
+            infoHash = "0123456789abcdef0123456789abcdef01234567",
+            cacheState = StreamDebridCacheState.NOT_CACHED
+        )
+        val other = stream(
+            addonName = "OtherAddon",
+            url = "https://example.com/other.m3u8"
+        )
+
+        val selected = StreamAutoPlaySelector.selectSameSourceStream(
+            streams = listOf(uncached, other),
+            addonName = "Mine"
+        )
+
+        assertNull(selected)
+    }
+
     private fun stream(
         addonName: String,
         url: String? = null,
         name: String? = null,
+        title: String? = null,
+        description: String? = null,
         bingeGroup: String? = null,
         infoHash: String? = null,
         cacheState: StreamDebridCacheState? = null,
         ytId: String? = null,
         externalUrl: String? = null,
-        filename: String? = null
+        filename: String? = null,
+        videoSize: Long? = null,
+        qualityValue: Int = -1
     ): Stream = Stream(
         name = name,
-        title = null,
-        description = null,
+        title = title,
+        description = description,
         url = url,
         ytId = ytId,
         infoHash = infoHash,
@@ -549,10 +649,12 @@ class StreamAutoPlaySelectorTest {
             bingeGroup = bingeGroup,
             countryWhitelist = null,
             proxyHeaders = null,
-            filename = filename
+            filename = filename,
+            videoSize = videoSize,
         ),
         addonName = addonName,
         addonLogo = null,
+        qualityValue = qualityValue,
         debridCacheStatus = cacheState?.let {
             StreamDebridCacheStatus(
                 providerId = "torbox",

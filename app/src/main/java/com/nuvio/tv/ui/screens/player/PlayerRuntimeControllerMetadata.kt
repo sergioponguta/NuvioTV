@@ -436,7 +436,12 @@ internal fun PlayerRuntimeController.evaluatePostPlayOverlayVisibility(positionM
         if (isUnplayable) return
 
         _uiState.update {
-            it.copy(postPlayMode = PostPlayMode.AutoPlay(nextEpisode = state.nextEpisode))
+            it.copy(
+                postPlayMode = PostPlayMode.AutoPlay(
+                    nextEpisode = state.nextEpisode,
+                    sourceName = state.currentStreamAddonName
+                )
+            )
         }
         if (streamAutoPlayNextEpisodeEnabledSetting) {
             playNextEpisode()

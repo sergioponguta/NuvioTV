@@ -318,23 +318,9 @@ fun PlayerScreen(
         )
     }
     val continueToNextEpisodeFromEndPrompt = {
-        val next = nextEpisodeForEndPrompt
-        if (next != null) {
-            viewModel.stopAndRelease()
-            val cb = currentOnPlaybackEnded
-            if (cb != null) {
-                cb(next.videoId, next.season, next.episode, null)
-            } else {
-                val (focusSeason, focusEpisode) = uiState.returnFocusSeasonEpisode(completed = true)
-                currentOnBackPress(
-                    uiState.currentVideoId,
-                    focusSeason,
-                    focusEpisode,
-                    false,
-                    true
-                )
-            }
-        }
+        // Same action as tapping the pre-end card: stay in the player and
+        // continue from the current source (picker if it has no stream).
+        viewModel.onEvent(PlayerEvent.OnPlayNextEpisode)
     }
 
     LaunchedEffect(uiState.playbackIssueReportStatus, uiState.playbackIssueReportId) {
@@ -1445,6 +1431,7 @@ fun PlayerScreen(
             NextEpisodeEndPromptOverlay(
                 nextEpisode = endPromptEpisode,
                 onContinue = continueToNextEpisodeFromEndPrompt,
+                sourceName = uiState.currentStreamAddonName,
                 onReturnToDetails = returnToDetailsFromEndPrompt,
                 modifier = playerControlsDim
             )

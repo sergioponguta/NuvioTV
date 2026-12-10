@@ -93,6 +93,94 @@ object StreamAutoPlaySelector {
         return selectBingeGroupMatch(visible, targetBingeGroup)
     }
 
+    /**
+     * Strict same-source pick for an explicit "next episode" tap: only playable
+     * streams from [addonName] compete, scored by next-episode filename, binge
+     * group, shared language cues in the stream text, quality value and closeness
+     * in size to the stream that is playing. Null when that source offers nothing
+     * playable for the next episode.
+     */
+    fun selectSameSourceStream(
+        streams: List<Stream>,
+        addonName: String,
+        bingeGroup: String? = null,
+        nextFilename: String? = null,
+        currentText: String? = null,
+        currentSizeBytes: Long? = null,
+        currentQualityValue: Int = -1
+    ): Stream? {
+        if (addonName.isBlank()) return null
+        val pool = streams.filter { it.addonName == addonName && !it.isExternal() && isPlayable(it) }
+        if (pool.isEmpty()) return null
+
+        val targetBingeGroup = bingeGroup?.trim().orEmpty()
+        val currentLanguages = languageCues(currentText)
+
+        fun score(stream: Stream): Int {
+            var total = 0
+            val filename = stream.behaviorHints?.filename ?: stream.clientResolve?.filename
+            if (nextFilename != null && FilenameEpisodeMatcher.matches(filename, nextFilename)) {
+                total += 100
+            }
+            if (targetBingeGroup.isNotEmpty() && stream.behaviorHints?.bingeGroup == targetBingeGroup) {
+                total += 60
+            }
+            if (currentLanguages.isNotEmpty()) {
+                val shared = currentLanguages.intersect(languageCues(streamText(stream)))
+                total += (shared.size * 15).coerceAtMost(45)
+            }
+            if (currentQualityValue > 0 && stream.qualityValue == currentQualityValue) total += 20
+            val size = streamVideoSize(stream)
+            if (currentSizeBytes != null && currentSizeBytes > 0 && size != null && size > 0) {
+                val ratio = size.toDouble() / currentSizeBytes.toDouble()
+                if (ratio in 0.5..2.0) total += 10
+            }
+            return total
+        }
+
+        fun sizeDifference(stream: Stream): Long {
+            val size = streamVideoSize(stream) ?: return Long.MAX_VALUE
+            val current = currentSizeBytes ?: return Long.MAX_VALUE
+            return kotlin.math.abs(size - current)
+        }
+
+        return pool.withIndex()
+            .sortedWith(
+                compareByDescending<IndexedValue<Stream>> { score(it.value) }
+                    .thenBy { sizeDifference(it.value) }
+                    .thenBy { it.index }
+            )
+            .firstOrNull()?.value
+    }
+
+    private fun streamText(stream: Stream): String = listOfNotNull(
+        stream.name,
+        stream.title,
+        stream.description,
+        stream.behaviorHints?.filename,
+        stream.clientResolve?.filename
+    ).joinToString(" ")
+
+    private fun streamVideoSize(stream: Stream): Long? =
+        stream.behaviorHints?.videoSize ?: stream.clientResolve?.stream?.raw?.size
+
+    private val languageCueVocabulary = listOf(
+        "latino", "castellano", "espanol", "dual", "ingles", "english", "subtitulado"
+    )
+
+    private val languageCuePatterns = languageCueVocabulary.map { cue ->
+        cue to Regex("\\b${Regex.escape(cue)}\\b")
+    }
+
+    private fun languageCues(text: String?): Set<String> {
+        if (text.isNullOrBlank()) return emptySet()
+        val normalized = java.text.Normalizer.normalize(text.lowercase(), java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "")
+        return languageCuePatterns.filter { (_, pattern) -> pattern.containsMatchIn(normalized) }
+            .map { (cue, _) -> cue }
+            .toSet()
+    }
+
     fun selectAutoPlayStream(
         streams: List<Stream>,
         mode: StreamAutoPlayMode,

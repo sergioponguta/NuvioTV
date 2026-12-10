@@ -207,6 +207,8 @@ private fun AutoPlayBody(
                 mode.searching -> stringResource(R.string.next_episode_finding_source)
                 !mode.sourceName.isNullOrBlank() && mode.countdownSec != null ->
                     stringResource(R.string.next_episode_playing_via, mode.sourceName, mode.countdownSec)
+                !mode.sourceName.isNullOrBlank() && !mode.searching ->
+                    stringResource(R.string.next_episode_same_source, mode.sourceName)
                 else -> null
             }
             if (statusText != null) {

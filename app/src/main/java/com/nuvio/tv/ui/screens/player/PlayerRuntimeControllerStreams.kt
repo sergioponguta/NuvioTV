@@ -679,6 +679,7 @@ private fun PlayerRuntimeController.applyStreamMetadata(stream: Stream) {
     applyStreamAudioDelay(stream.behaviorHints?.audioDelayMs, stream.behaviorHints?.audioDelayLanguage)
     currentVideoHash = stream.behaviorHints?.videoHash
     currentVideoSize = stream.behaviorHints?.videoSize
+    currentStreamQualityValue = stream.qualityValue
     streamSubtitles = stream.subtitles
     currentAddonName = stream.addonName
     currentAddonLogo = stream.addonLogo
@@ -737,6 +738,7 @@ internal fun PlayerRuntimeController.handleStreamRedirect(requestedUrl: String, 
         currentFilename = target.behaviorHints?.filename
         currentVideoHash = target.behaviorHints?.videoHash
         currentVideoSize = target.behaviorHints?.videoSize
+        currentStreamQualityValue = target.qualityValue
         currentStreamBingeGroup = target.behaviorHints?.bingeGroup
         currentAddonName = target.addonName
         currentAddonLogo = target.addonLogo
@@ -2040,7 +2042,28 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
                     (!playerSettings.streamAutoPlayNextEpisodeEnabled ||
                         !playerSettings.streamAutoPlayNextEpisodeFallbackEnabled) &&
                     playerSettings.streamAutoPlayPreferBingeGroupForNextEpisode
-            if (playerSettings.streamAutoPlayMode == StreamAutoPlayMode.MANUAL && !shouldAutoSelectInManualMode) {
+
+            // An explicit tap on the next-episode suggestion means "continue from
+            // the source I am watching": strict same-source selection, and no other
+            // addon auto-plays (the picker opens instead when that source fails).
+            val sameSourceAddonName = currentAddonName?.takeIf { it.isNotBlank() }
+                ?: state.currentStreamAddonName?.takeIf { it.isNotBlank() }
+            val strictSameSource = userInitiated && sameSourceAddonName != null &&
+                scraperIdFromPluginBingeGroup(currentStreamBingeGroup) == null
+            val nextFilenameForSameSource =
+                com.nuvio.tv.core.player.FilenameEpisodeMatcher.buildNextFilename(
+                    filename = currentFilename.orEmpty(),
+                    currentSeason = state.currentSeason,
+                    currentEpisode = state.currentEpisode ?: 0,
+                    nextSeason = nextVideo.season,
+                    nextEpisode = nextVideo.episode ?: 0
+                ) ?: currentFilename?.takeIf { it.isNotBlank() }
+            val currentTextForSameSource = listOfNotNull(
+                state.currentStreamName,
+                currentStreamDescription,
+                currentFilename
+            ).joinToString(" ")
+            if (playerSettings.streamAutoPlayMode == StreamAutoPlayMode.MANUAL && !shouldAutoSelectInManualMode && !strictSameSource) {
                 _uiState.update {
                     it.copy(
                         postPlayMode = null,
@@ -2088,7 +2111,30 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
             // finishes, so the waiting code below resumes without polling.
             val searchSettled = CompletableDeferred<Unit>()
 
+            fun trySameSource(data: List<AddonStreams>): Stream? {
+                val addonName = sameSourceAddonName ?: return null
+                val orderedStreams = StreamAutoPlaySelector.orderAddonStreams(
+                    data.withoutAddonsWhenContinuingPlugin(currentStreamBingeGroup),
+                    installedAddonOrder,
+                    preferredServerNames
+                )
+                return StreamAutoPlaySelector.selectSameSourceStream(
+                    streams = orderedStreams.flatMap { it.streams },
+                    addonName = addonName,
+                    bingeGroup = if (playerSettings.streamAutoPlayPreferBingeGroupForNextEpisode) {
+                        currentStreamBingeGroup
+                    } else {
+                        null
+                    },
+                    nextFilename = nextFilenameForSameSource,
+                    currentText = currentTextForSameSource,
+                    currentSizeBytes = currentVideoSize,
+                    currentQualityValue = currentStreamQualityValue
+                )
+            }
+
             fun trySelectStream(data: List<AddonStreams>): Stream? {
+                if (strictSameSource) return trySameSource(data)
                 val orderedStreams = StreamAutoPlaySelector.orderAddonStreams(
                     data.withoutAddonsWhenContinuingPlugin(currentStreamBingeGroup),
                     installedAddonOrder,
@@ -2157,6 +2203,7 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
             }
 
             fun tryFilenameOnly(data: List<AddonStreams>): Stream? {
+                if (strictSameSource) return trySameSource(data)
                 val nextFilename = com.nuvio.tv.core.player.FilenameEpisodeMatcher.buildNextFilename(
                     filename = currentFilename.orEmpty(),
                     currentSeason = _uiState.value.currentSeason,
@@ -2203,6 +2250,7 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
                             if (!autoSelectTriggered) {
                                 val candidate = when {
                                     timeoutElapsed -> trySelectStream(result.data)
+                                    strictSameSource -> trySameSource(result.data)
                                     playerSettings.streamAutoPlayPreferBingeGroupForNextEpisode ->
                                         tryBingeGroupOnly(result.data)
                                     else -> null
@@ -2272,7 +2320,9 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
             }
             if (streamToPlay != null) {
                 val sourceName = (streamToPlay.name?.takeIf { it.isNotBlank() } ?: streamToPlay.addonName).trim()
-                for (remaining in 3 downTo 1) {
+                // An explicit tap already confirmed the choice; only unattended
+                // autoplay shows the 3-2-1 countdown.
+                for (remaining in (if (userInitiated) 0 else 3) downTo 1) {
                     _uiState.update { current ->
                         val episodeForMode = current.nextEpisode ?: nextInfo
                         current.copy(
