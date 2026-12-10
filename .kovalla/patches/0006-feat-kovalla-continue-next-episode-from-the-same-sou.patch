@@ -1,0 +1,510 @@
+From 3139b17487532b5000480957f11a7a6e467257a6 Mon Sep 17 00:00:00 2001
+From: Sergio Ponguta <sergioponguta@gmail.com>
+Date: Thu, 10 Dec 2026 13:52:11 -0500
+Subject: [PATCH] feat(kovalla): continue next episode from the same source on
+ tap
+
+- playNextEpisode(userInitiated) now selects strictly from the current addon
+  (filename/binge/language/quality/size scoring); picker when it has no stream
+- skip the 3-2-1 countdown on an explicit tap; native autoplay keeps it
+- end-of-episode prompt Yes stays in the player via OnPlayNextEpisode
+- card and end prompt show the current source name
+- tests: same-source selector strictness, scoring, binge, null case
+---
+ .../tv/core/player/StreamAutoPlaySelector.kt  |  88 ++++++++++++++
+ .../player/NextEpisodeEndPromptOverlay.kt     |   9 ++
+ .../screens/player/PlayerRuntimeController.kt |   1 +
+ .../player/PlayerRuntimeControllerMetadata.kt |   7 +-
+ .../player/PlayerRuntimeControllerStreams.kt  |  54 ++++++++-
+ .../tv/ui/screens/player/PlayerScreen.kt      |  21 +---
+ .../tv/ui/screens/player/PostPlayOverlay.kt   |   2 +
+ app/src/main/res/values-b+es+419/strings.xml  |   1 +
+ app/src/main/res/values/strings.xml           |   1 +
+ .../core/player/StreamAutoPlaySelectorTest.kt | 110 +++++++++++++++++-
+ 10 files changed, 270 insertions(+), 24 deletions(-)
+
+diff --git a/app/src/main/java/com/nuvio/tv/core/player/StreamAutoPlaySelector.kt b/app/src/main/java/com/nuvio/tv/core/player/StreamAutoPlaySelector.kt
+index 007910408..0c8c62d74 100644
+--- a/app/src/main/java/com/nuvio/tv/core/player/StreamAutoPlaySelector.kt
++++ b/app/src/main/java/com/nuvio/tv/core/player/StreamAutoPlaySelector.kt
+@@ -93,6 +93,94 @@ object StreamAutoPlaySelector {
+         return selectBingeGroupMatch(visible, targetBingeGroup)
+     }
+ 
++    /**
++     * Strict same-source pick for an explicit "next episode" tap: only playable
++     * streams from [addonName] compete, scored by next-episode filename, binge
++     * group, shared language cues in the stream text, quality value and closeness
++     * in size to the stream that is playing. Null when that source offers nothing
++     * playable for the next episode.
++     */
++    fun selectSameSourceStream(
++        streams: List<Stream>,
++        addonName: String,
++        bingeGroup: String? = null,
++        nextFilename: String? = null,
++        currentText: String? = null,
++        currentSizeBytes: Long? = null,
++        currentQualityValue: Int = -1
++    ): Stream? {
++        if (addonName.isBlank()) return null
++        val pool = streams.filter { it.addonName == addonName && !it.isExternal() && isPlayable(it) }
++        if (pool.isEmpty()) return null
++
++        val targetBingeGroup = bingeGroup?.trim().orEmpty()
++        val currentLanguages = languageCues(currentText)
++
++        fun score(stream: Stream): Int {
++            var total = 0
++            val filename = stream.behaviorHints?.filename ?: stream.clientResolve?.filename
++            if (nextFilename != null && FilenameEpisodeMatcher.matches(filename, nextFilename)) {
++                total += 100
++            }
++            if (targetBingeGroup.isNotEmpty() && stream.behaviorHints?.bingeGroup == targetBingeGroup) {
++                total += 60
++            }
++            if (currentLanguages.isNotEmpty()) {
++                val shared = currentLanguages.intersect(languageCues(streamText(stream)))
++                total += (shared.size * 15).coerceAtMost(45)
++            }
++            if (currentQualityValue > 0 && stream.qualityValue == currentQualityValue) total += 20
++            val size = streamVideoSize(stream)
++            if (currentSizeBytes != null && currentSizeBytes > 0 && size != null && size > 0) {
++                val ratio = size.toDouble() / currentSizeBytes.toDouble()
++                if (ratio in 0.5..2.0) total += 10
++            }
++            return total
++        }
++
++        fun sizeDifference(stream: Stream): Long {
++            val size = streamVideoSize(stream) ?: return Long.MAX_VALUE
++            val current = currentSizeBytes ?: return Long.MAX_VALUE
++            return kotlin.math.abs(size - current)
++        }
++
++        return pool.withIndex()
++            .sortedWith(
++                compareByDescending<IndexedValue<Stream>> { score(it.value) }
++                    .thenBy { sizeDifference(it.value) }
++                    .thenBy { it.index }
++            )
++            .firstOrNull()?.value
++    }
++
++    private fun streamText(stream: Stream): String = listOfNotNull(
++        stream.name,
++        stream.title,
++        stream.description,
++        stream.behaviorHints?.filename,
++        stream.clientResolve?.filename
++    ).joinToString(" ")
++
++    private fun streamVideoSize(stream: Stream): Long? =
++        stream.behaviorHints?.videoSize ?: stream.clientResolve?.stream?.raw?.size
++
++    private val languageCueVocabulary = listOf(
++        "latino", "castellano", "espanol", "dual", "ingles", "english", "subtitulado"
++    )
++
++    private val languageCuePatterns = languageCueVocabulary.map { cue ->
++        cue to Regex("\\b${Regex.escape(cue)}\\b")
++    }
++
++    private fun languageCues(text: String?): Set<String> {
++        if (text.isNullOrBlank()) return emptySet()
++        val normalized = java.text.Normalizer.normalize(text.lowercase(), java.text.Normalizer.Form.NFD)
++            .replace(Regex("\\p{Mn}+"), "")
++        return languageCuePatterns.filter { (_, pattern) -> pattern.containsMatchIn(normalized) }
++            .map { (cue, _) -> cue }
++            .toSet()
++    }
++
+     fun selectAutoPlayStream(
+         streams: List<Stream>,
+         mode: StreamAutoPlayMode,
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/NextEpisodeEndPromptOverlay.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/NextEpisodeEndPromptOverlay.kt
+index 45a096675..44cbf7b09 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/NextEpisodeEndPromptOverlay.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/NextEpisodeEndPromptOverlay.kt
+@@ -44,6 +44,7 @@ fun NextEpisodeEndPromptOverlay(
+     nextEpisode: NextEpisodeInfo,
+     onContinue: () -> Unit,
+     onReturnToDetails: () -> Unit,
++    sourceName: String? = null,
+     modifier: Modifier = Modifier
+ ) {
+     val continueFocusRequester = remember { FocusRequester() }
+@@ -103,6 +104,14 @@ fun NextEpisodeEndPromptOverlay(
+                 maxLines = 2,
+                 overflow = TextOverflow.Ellipsis
+             )
++            if (!sourceName.isNullOrBlank()) {
++                Text(
++                    text = stringResource(R.string.next_episode_same_source, sourceName),
++                    style = MaterialTheme.typography.bodyMedium,
++                    color = Color.White.copy(alpha = 0.62f),
++                    textAlign = TextAlign.Center
++                )
++            }
+ 
+             Spacer(modifier = Modifier.height(14.dp))
+ 
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeController.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeController.kt
+index e50966f81..1eb95979c 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeController.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeController.kt
+@@ -219,6 +219,7 @@ class PlayerRuntimeController(
+ 
+     internal var currentVideoHash: String? = navigationArgs.videoHash
+     internal var currentVideoSize: Long? = navigationArgs.videoSize
++    internal var currentStreamQualityValue: Int = -1
+     internal var currentFilename: String? = navigationArgs.filename
+         ?: streamFilenameFromUrl(initialStreamUrl)
+     internal var currentAddonName: String? = navigationArgs.addonName
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerMetadata.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerMetadata.kt
+index 394125eb3..9e772b235 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerMetadata.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerMetadata.kt
+@@ -436,7 +436,12 @@ internal fun PlayerRuntimeController.evaluatePostPlayOverlayVisibility(positionM
+         if (isUnplayable) return
+ 
+         _uiState.update {
+-            it.copy(postPlayMode = PostPlayMode.AutoPlay(nextEpisode = state.nextEpisode))
++            it.copy(
++                postPlayMode = PostPlayMode.AutoPlay(
++                    nextEpisode = state.nextEpisode,
++                    sourceName = state.currentStreamAddonName
++                )
++            )
+         }
+         if (streamAutoPlayNextEpisodeEnabledSetting) {
+             playNextEpisode()
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerStreams.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerStreams.kt
+index 3d5de3674..d5664f6e7 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerStreams.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerStreams.kt
+@@ -679,6 +679,7 @@ private fun PlayerRuntimeController.applyStreamMetadata(stream: Stream) {
+     applyStreamAudioDelay(stream.behaviorHints?.audioDelayMs, stream.behaviorHints?.audioDelayLanguage)
+     currentVideoHash = stream.behaviorHints?.videoHash
+     currentVideoSize = stream.behaviorHints?.videoSize
++    currentStreamQualityValue = stream.qualityValue
+     streamSubtitles = stream.subtitles
+     currentAddonName = stream.addonName
+     currentAddonLogo = stream.addonLogo
+@@ -737,6 +738,7 @@ internal fun PlayerRuntimeController.handleStreamRedirect(requestedUrl: String,
+         currentFilename = target.behaviorHints?.filename
+         currentVideoHash = target.behaviorHints?.videoHash
+         currentVideoSize = target.behaviorHints?.videoSize
++        currentStreamQualityValue = target.qualityValue
+         currentStreamBingeGroup = target.behaviorHints?.bingeGroup
+         currentAddonName = target.addonName
+         currentAddonLogo = target.addonLogo
+@@ -2040,7 +2042,28 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
+                     (!playerSettings.streamAutoPlayNextEpisodeEnabled ||
+                         !playerSettings.streamAutoPlayNextEpisodeFallbackEnabled) &&
+                     playerSettings.streamAutoPlayPreferBingeGroupForNextEpisode
+-            if (playerSettings.streamAutoPlayMode == StreamAutoPlayMode.MANUAL && !shouldAutoSelectInManualMode) {
++
++            // An explicit tap on the next-episode suggestion means "continue from
++            // the source I am watching": strict same-source selection, and no other
++            // addon auto-plays (the picker opens instead when that source fails).
++            val sameSourceAddonName = currentAddonName?.takeIf { it.isNotBlank() }
++                ?: state.currentStreamAddonName?.takeIf { it.isNotBlank() }
++            val strictSameSource = userInitiated && sameSourceAddonName != null &&
++                scraperIdFromPluginBingeGroup(currentStreamBingeGroup) == null
++            val nextFilenameForSameSource =
++                com.nuvio.tv.core.player.FilenameEpisodeMatcher.buildNextFilename(
++                    filename = currentFilename.orEmpty(),
++                    currentSeason = state.currentSeason,
++                    currentEpisode = state.currentEpisode ?: 0,
++                    nextSeason = nextVideo.season,
++                    nextEpisode = nextVideo.episode ?: 0
++                ) ?: currentFilename?.takeIf { it.isNotBlank() }
++            val currentTextForSameSource = listOfNotNull(
++                state.currentStreamName,
++                currentStreamDescription,
++                currentFilename
++            ).joinToString(" ")
++            if (playerSettings.streamAutoPlayMode == StreamAutoPlayMode.MANUAL && !shouldAutoSelectInManualMode && !strictSameSource) {
+                 _uiState.update {
+                     it.copy(
+                         postPlayMode = null,
+@@ -2088,7 +2111,30 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
+             // finishes, so the waiting code below resumes without polling.
+             val searchSettled = CompletableDeferred<Unit>()
+ 
++            fun trySameSource(data: List<AddonStreams>): Stream? {
++                val addonName = sameSourceAddonName ?: return null
++                val orderedStreams = StreamAutoPlaySelector.orderAddonStreams(
++                    data.withoutAddonsWhenContinuingPlugin(currentStreamBingeGroup),
++                    installedAddonOrder,
++                    preferredServerNames
++                )
++                return StreamAutoPlaySelector.selectSameSourceStream(
++                    streams = orderedStreams.flatMap { it.streams },
++                    addonName = addonName,
++                    bingeGroup = if (playerSettings.streamAutoPlayPreferBingeGroupForNextEpisode) {
++                        currentStreamBingeGroup
++                    } else {
++                        null
++                    },
++                    nextFilename = nextFilenameForSameSource,
++                    currentText = currentTextForSameSource,
++                    currentSizeBytes = currentVideoSize,
++                    currentQualityValue = currentStreamQualityValue
++                )
++            }
++
+             fun trySelectStream(data: List<AddonStreams>): Stream? {
++                if (strictSameSource) return trySameSource(data)
+                 val orderedStreams = StreamAutoPlaySelector.orderAddonStreams(
+                     data.withoutAddonsWhenContinuingPlugin(currentStreamBingeGroup),
+                     installedAddonOrder,
+@@ -2157,6 +2203,7 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
+             }
+ 
+             fun tryFilenameOnly(data: List<AddonStreams>): Stream? {
++                if (strictSameSource) return trySameSource(data)
+                 val nextFilename = com.nuvio.tv.core.player.FilenameEpisodeMatcher.buildNextFilename(
+                     filename = currentFilename.orEmpty(),
+                     currentSeason = _uiState.value.currentSeason,
+@@ -2203,6 +2250,7 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
+                             if (!autoSelectTriggered) {
+                                 val candidate = when {
+                                     timeoutElapsed -> trySelectStream(result.data)
++                                    strictSameSource -> trySameSource(result.data)
+                                     playerSettings.streamAutoPlayPreferBingeGroupForNextEpisode ->
+                                         tryBingeGroupOnly(result.data)
+                                     else -> null
+@@ -2272,7 +2320,9 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
+             }
+             if (streamToPlay != null) {
+                 val sourceName = (streamToPlay.name?.takeIf { it.isNotBlank() } ?: streamToPlay.addonName).trim()
+-                for (remaining in 3 downTo 1) {
++                // An explicit tap already confirmed the choice; only unattended
++                // autoplay shows the 3-2-1 countdown.
++                for (remaining in (if (userInitiated) 0 else 3) downTo 1) {
+                     _uiState.update { current ->
+                         val episodeForMode = current.nextEpisode ?: nextInfo
+                         current.copy(
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerScreen.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerScreen.kt
+index 76a60dbe4..d63972e2d 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerScreen.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerScreen.kt
+@@ -318,23 +318,9 @@ fun PlayerScreen(
+         )
+     }
+     val continueToNextEpisodeFromEndPrompt = {
+-        val next = nextEpisodeForEndPrompt
+-        if (next != null) {
+-            viewModel.stopAndRelease()
+-            val cb = currentOnPlaybackEnded
+-            if (cb != null) {
+-                cb(next.videoId, next.season, next.episode, null)
+-            } else {
+-                val (focusSeason, focusEpisode) = uiState.returnFocusSeasonEpisode(completed = true)
+-                currentOnBackPress(
+-                    uiState.currentVideoId,
+-                    focusSeason,
+-                    focusEpisode,
+-                    false,
+-                    true
+-                )
+-            }
+-        }
++        // Same action as tapping the pre-end card: stay in the player and
++        // continue from the current source (picker if it has no stream).
++        viewModel.onEvent(PlayerEvent.OnPlayNextEpisode)
+     }
+ 
+     LaunchedEffect(uiState.playbackIssueReportStatus, uiState.playbackIssueReportId) {
+@@ -1445,6 +1431,7 @@ fun PlayerScreen(
+             NextEpisodeEndPromptOverlay(
+                 nextEpisode = endPromptEpisode,
+                 onContinue = continueToNextEpisodeFromEndPrompt,
++                sourceName = uiState.currentStreamAddonName,
+                 onReturnToDetails = returnToDetailsFromEndPrompt,
+                 modifier = playerControlsDim
+             )
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PostPlayOverlay.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PostPlayOverlay.kt
+index e22855b2b..8e3985ca7 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PostPlayOverlay.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PostPlayOverlay.kt
+@@ -207,6 +207,8 @@ private fun AutoPlayBody(
+                 mode.searching -> stringResource(R.string.next_episode_finding_source)
+                 !mode.sourceName.isNullOrBlank() && mode.countdownSec != null ->
+                     stringResource(R.string.next_episode_playing_via, mode.sourceName, mode.countdownSec)
++                !mode.sourceName.isNullOrBlank() && !mode.searching ->
++                    stringResource(R.string.next_episode_same_source, mode.sourceName)
+                 else -> null
+             }
+             if (statusText != null) {
+diff --git a/app/src/main/res/values-b+es+419/strings.xml b/app/src/main/res/values-b+es+419/strings.xml
+index bdaaba9cd..f9845c7b7 100644
+--- a/app/src/main/res/values-b+es+419/strings.xml
++++ b/app/src/main/res/values-b+es+419/strings.xml
+@@ -2028,6 +2028,7 @@
+     <string name="next_episode_label">Siguiente Episodio</string>
+     <string name="next_episode_finding_source">Buscando fuente…</string>
+     <string name="next_episode_playing_via">Reproduciendo vía %1$s en %2$ds</string>
++    <string name="next_episode_same_source">Misma fuente: %1$s</string>
+     <string name="next_episode_play">Reproducir</string>
+     <string name="player_next_episode_prompt_title">¿Continuar viendo?</string>
+     <string name="player_next_episode_prompt_message">¿Deseas reproducir el siguiente episodio?</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index a93b6950e..0d001fb33 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -2032,6 +2032,7 @@
+     <string name="next_episode_label">Next Episode</string>
+     <string name="next_episode_finding_source">Finding source…</string>
+     <string name="next_episode_playing_via">Playing via %1$s in %2$ds</string>
++    <string name="next_episode_same_source">Same source: %1$s</string>
+     <string name="next_episode_play">Play</string>
+     <string name="player_next_episode_prompt_title">Continue watching?</string>
+     <string name="player_next_episode_prompt_message">Do you want to play the next episode?</string>
+diff --git a/app/src/test/java/com/nuvio/tv/core/player/StreamAutoPlaySelectorTest.kt b/app/src/test/java/com/nuvio/tv/core/player/StreamAutoPlaySelectorTest.kt
+index dfa59de1c..2af82d686 100644
+--- a/app/src/test/java/com/nuvio/tv/core/player/StreamAutoPlaySelectorTest.kt
++++ b/app/src/test/java/com/nuvio/tv/core/player/StreamAutoPlaySelectorTest.kt
+@@ -525,20 +525,120 @@ class StreamAutoPlaySelectorTest {
+         assertEquals(listOf(regular, cachedDebrid), ordered)
+     }
+ 
++    @Test
++    fun `same source pick only considers the current addon`() {
++        val otherAddonMatch = stream(
++            addonName = "OtherAddon",
++            url = "https://example.com/other.m3u8",
++            filename = "Show.S01E04.mkv"
++        )
++        val mine = stream(
++            addonName = "Mine",
++            url = "https://example.com/mine.m3u8",
++            filename = "Show.S01E04.LATINO.mkv"
++        )
++
++        val selected = StreamAutoPlaySelector.selectSameSourceStream(
++            streams = listOf(otherAddonMatch, mine),
++            addonName = "Mine",
++            nextFilename = "Show.S01E04.mkv"
++        )
++
++        assertEquals(mine, selected)
++    }
++
++    @Test
++    fun `same source pick prefers filename language quality and size match`() {
++        val wrongLanguage = stream(
++            addonName = "Mine",
++            url = "https://example.com/wrong.m3u8",
++            name = "English 720p",
++            filename = "Show.S01E04.ENG.720p.mkv",
++            videoSize = 400_000_000L,
++            qualityValue = 2
++        )
++        val rightOne = stream(
++            addonName = "Mine",
++            url = "https://example.com/right.m3u8",
++            name = "Latino 1080p",
++            filename = "Show.S01E04.LATINO.1080p.mkv",
++            videoSize = 1_100_000_000L,
++            qualityValue = 3
++        )
++
++        val selected = StreamAutoPlaySelector.selectSameSourceStream(
++            streams = listOf(wrongLanguage, rightOne),
++            addonName = "Mine",
++            nextFilename = "Show.S01E04.LATINO.1080p.mkv",
++            currentText = "Latino 1080p Show.S01E03.LATINO.1080p.mkv",
++            currentSizeBytes = 1_000_000_000L,
++            currentQualityValue = 3
++        )
++
++        assertEquals(rightOne, selected)
++    }
++
++    @Test
++    fun `same source pick prefers binge group over first playable`() {
++        val first = stream(
++            addonName = "Mine",
++            url = "https://example.com/first.m3u8",
++            name = "First"
++        )
++        val binge = stream(
++            addonName = "Mine",
++            url = "https://example.com/binge.m3u8",
++            name = "Binge",
++            bingeGroup = "same-group"
++        )
++
++        val selected = StreamAutoPlaySelector.selectSameSourceStream(
++            streams = listOf(first, binge),
++            addonName = "Mine",
++            bingeGroup = "same-group"
++        )
++
++        assertEquals(binge, selected)
++    }
++
++    @Test
++    fun `same source pick returns null when the source has no playable stream`() {
++        val uncached = stream(
++            addonName = "Mine",
++            infoHash = "0123456789abcdef0123456789abcdef01234567",
++            cacheState = StreamDebridCacheState.NOT_CACHED
++        )
++        val other = stream(
++            addonName = "OtherAddon",
++            url = "https://example.com/other.m3u8"
++        )
++
++        val selected = StreamAutoPlaySelector.selectSameSourceStream(
++            streams = listOf(uncached, other),
++            addonName = "Mine"
++        )
++
++        assertNull(selected)
++    }
++
+     private fun stream(
+         addonName: String,
+         url: String? = null,
+         name: String? = null,
++        title: String? = null,
++        description: String? = null,
+         bingeGroup: String? = null,
+         infoHash: String? = null,
+         cacheState: StreamDebridCacheState? = null,
+         ytId: String? = null,
+         externalUrl: String? = null,
+-        filename: String? = null
++        filename: String? = null,
++        videoSize: Long? = null,
++        qualityValue: Int = -1
+     ): Stream = Stream(
+         name = name,
+-        title = null,
+-        description = null,
++        title = title,
++        description = description,
+         url = url,
+         ytId = ytId,
+         infoHash = infoHash,
+@@ -549,10 +649,12 @@ class StreamAutoPlaySelectorTest {
+             bingeGroup = bingeGroup,
+             countryWhitelist = null,
+             proxyHeaders = null,
+-            filename = filename
++            filename = filename,
++            videoSize = videoSize,
+         ),
+         addonName = addonName,
+         addonLogo = null,
++        qualityValue = qualityValue,
+         debridCacheStatus = cacheState?.let {
+             StreamDebridCacheStatus(
+                 providerId = "torbox",
+-- 
+2.43.0
+

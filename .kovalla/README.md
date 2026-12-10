@@ -40,6 +40,14 @@ desde la rama por defecto.
    Los chips de estas filas miden 24 dp y la fila 32 dp (el `FilterChip` de TV mide 32 dp y la
    fila anterior 56 dp). Reutiliza el parser de releases de Direct Debrid para la resolución.
 
+6. **Siguiente episodio desde la misma fuente**: tocar la tarjeta «Siguiente episodio» (o «Sí»
+   en la pantalla final) reproduce el siguiente episodio buscando solo en el addon que se está
+   viendo, prefiriendo el archivo que coincide con el patrón del actual llevado al siguiente
+   episodio, el mismo `bingeGroup`, el mismo idioma/calidad y un peso parecido. Sin countdown
+   cuando el toque es explícito (el autoplay desatendido lo mantiene). Si esa fuente no tiene
+   el episodio, se abre el selector de fuentes en vez de cambiar de fuente en silencio. La
+   tarjeta y la pantalla final muestran la fuente actual («Misma fuente: …»).
+
 ## Esquema de versiones (importante para el actualizador)
 
 El actualizador compara el **tag** de la release con `BuildConfig.VERSION_NAME` usando semver, y
